@@ -81,14 +81,17 @@ SdramHandle::Result SdramHandle::PeriphInit()
     dsy_sdram.hsdram.Init.ReadBurst       = FMC_SDRAM_RBURST_ENABLE;
     dsy_sdram.hsdram.Init.ReadPipeDelay   = FMC_SDRAM_RPIPE_DELAY_0;
     /* SdramTiming */
-    // This seems pretty stable
-    SdramTiming.LoadToActiveDelay    = 1;
-    SdramTiming.ExitSelfRefreshDelay = 5;
-    SdramTiming.SelfRefreshTime      = 4;
-    SdramTiming.RowCycleDelay        = 6;
+    // IS42SM32160E-6 / AS4C16M32MSA-6 minimums at SDCLK 100 MHz (10 ns):
+    // tMRD 2 clk, tXSR 80 ns, tRAS 42 ns, tRC 60 ns + tRFC 80 ns (FMC uses
+    // TRC after refresh), tRP 18 ns, tRCD 18 ns. TWR >= TRC - TRCD - TRP; TWR
+    // must not exceed TRCD or the FMC stretches TRCD (RM0433).
+    SdramTiming.LoadToActiveDelay    = 2;
+    SdramTiming.ExitSelfRefreshDelay = 8;
+    SdramTiming.SelfRefreshTime      = 5;
+    SdramTiming.RowCycleDelay        = 8;
     SdramTiming.WriteRecoveryTime    = 3;
-    SdramTiming.RPDelay              = 16;
-    SdramTiming.RCDDelay             = 8;
+    SdramTiming.RPDelay              = 2;
+    SdramTiming.RCDDelay             = 3;
 
     /*
     SdramTiming.LoadToActiveDelay    = 2;
@@ -159,7 +162,8 @@ SdramHandle::Result SdramHandle::DeviceInit()
     HAL_SDRAM_SendCommand(&dsy_sdram.hsdram, &Command, 0x1000);
 
     //HAL_SDRAM_ProgramRefreshRate(hsdram, 0x56A - 20);
-    HAL_SDRAM_ProgramRefreshRate(&dsy_sdram.hsdram, 0x81A - 20);
+    // 64 ms / 8192 rows * 100 MHz = 781; RM0433 subtracts 20.
+    HAL_SDRAM_ProgramRefreshRate(&dsy_sdram.hsdram, 781 - 20);
     return Result::OK;
 }
 
