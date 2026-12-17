@@ -5,6 +5,9 @@ using namespace daisy;
 /** Local HAL handle */
 SD_HandleTypeDef hsd1;
 
+/** Pin drive for the configured speed; BSP_SD_Init may start slower */
+static uint32_t sd_gpio_speed = GPIO_SPEED_FREQ_VERY_HIGH;
+
 SdmmcHandler::Result SdmmcHandler::Init(const Config& cfg)
 {
     hsd1.Instance            = SDMMC1;
@@ -18,11 +21,26 @@ SdmmcHandler::Result SdmmcHandler::Init(const Config& cfg)
 
     switch(cfg.speed)
     {
-        case Speed::SLOW: hsd1.Init.ClockDiv = 250; break;
-        case Speed::MEDIUM_SLOW: hsd1.Init.ClockDiv = 8; break;
-        case Speed::STANDARD: hsd1.Init.ClockDiv = 4; break;
-        case Speed::FAST: hsd1.Init.ClockDiv = 2; break;
-        case Speed::VERY_FAST: hsd1.Init.ClockDiv = 1; break;
+        case Speed::SLOW:
+            hsd1.Init.ClockDiv = 250;
+            sd_gpio_speed      = GPIO_SPEED_FREQ_LOW;
+            break;
+        case Speed::MEDIUM_SLOW:
+            hsd1.Init.ClockDiv = 8;
+            sd_gpio_speed      = GPIO_SPEED_FREQ_MEDIUM;
+            break;
+        case Speed::STANDARD:
+            hsd1.Init.ClockDiv = 4;
+            sd_gpio_speed      = GPIO_SPEED_FREQ_HIGH;
+            break;
+        case Speed::FAST:
+            hsd1.Init.ClockDiv = 2;
+            sd_gpio_speed      = GPIO_SPEED_FREQ_VERY_HIGH;
+            break;
+        case Speed::VERY_FAST:
+            hsd1.Init.ClockDiv = 1;
+            sd_gpio_speed      = GPIO_SPEED_FREQ_VERY_HIGH;
+            break;
     }
     return Result::OK;
 }
@@ -52,17 +70,8 @@ void HAL_SD_MspInit(SD_HandleTypeDef* sdHandle)
             PC8     ------> SDMMC1_D0 
         */
 
-        // Adjust the gpio drive strength based on the clock divider,
-        // which is derived from the Speed config
-        uint32_t gpioSpeed = GPIO_SPEED_FREQ_VERY_HIGH;
-        switch(sdHandle->Init.ClockDiv)
-        {
-            case 250: gpioSpeed = GPIO_SPEED_FREQ_LOW; break;     // SLOW
-            case 8: gpioSpeed = GPIO_SPEED_FREQ_MEDIUM; break;    // MEDIUM_SLOW
-            case 4: gpioSpeed = GPIO_SPEED_FREQ_HIGH; break;      // STANDARD
-            case 2: gpioSpeed = GPIO_SPEED_FREQ_VERY_HIGH; break; // FAST
-            case 1: gpioSpeed = GPIO_SPEED_FREQ_VERY_HIGH; break; // VERY_FAST
-        }
+        // Drive strength follows the configured Speed
+        const uint32_t gpioSpeed = sd_gpio_speed;
 
         GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_8;
         if(sdHandle->Init.BusWide == SDMMC_BUS_WIDE_4B)
