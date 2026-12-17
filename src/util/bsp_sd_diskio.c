@@ -23,6 +23,16 @@ uint8_t BSP_SD_Init(void)
     {
         return MSD_ERROR_SD_NOT_PRESENT;
     }
+    /* The CMD6 switch to high speed runs in default-speed timing, so hold the
+       bus at <= 25 MHz until it is done, then apply the requested divider */
+    const uint32_t clock_div = hsd1.Init.ClockDiv;
+    const uint32_t ds_div    = (HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SDMMC)
+                             + 2U * 25000000U - 1U)
+                            / (2U * 25000000U);
+    if(clock_div < ds_div)
+    {
+        hsd1.Init.ClockDiv = ds_div;
+    }
     /* HAL SD initialization */
     sd_state = HAL_SD_Init(&hsd1);
     /* Configure SD Bus width (4 bits mode selected) */
@@ -35,6 +45,15 @@ uint8_t BSP_SD_Init(void)
         }
         if(HAL_SD_ConfigSpeedBusOperation(&hsd1, SDMMC_SPEED_MODE_AUTO)
            != HAL_OK)
+        {
+            sd_state = MSD_ERROR;
+        }
+    }
+    if(sd_state == MSD_OK && hsd1.Init.ClockDiv != clock_div)
+    {
+        /* Card is in high-speed mode now; the HAL caps the clock to its grade */
+        hsd1.Init.ClockDiv = clock_div;
+        if(HAL_SD_ConfigWideBusOperation(&hsd1, hsd1.Init.BusWide) != HAL_OK)
         {
             sd_state = MSD_ERROR;
         }
