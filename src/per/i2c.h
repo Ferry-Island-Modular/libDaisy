@@ -218,6 +218,12 @@ class I2CHandle
                               uint32_t timeout);
 
 
+    /** Error recovery: aborts any DMA transfer (its callback gets ERR),
+    *   drops queued ones, clocks a stuck slave off the bus and re-inits.
+    *   Re-init resets this peripheral's NVIC priorities to (0, 0).
+    */
+    Result Recover();
+
     class Impl; /**< & */
 
   private:

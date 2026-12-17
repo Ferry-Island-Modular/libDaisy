@@ -95,6 +95,10 @@ class I2CHandle::Impl
 
     void InitPins();
     void DeinitPins();
+
+    bool              WaitReady(uint32_t timeout_ms);
+    void              ClearBus();
+    I2CHandle::Result Recover();
 };
 
 // ======================================================================
@@ -281,13 +285,36 @@ I2CHandle::Result I2CHandle::Impl::Init(const I2CHandle::Config& config)
     return I2CHandle::Result::OK;
 }
 
+// Waits for the handle to be READY and, as master, the bus to be idle.
+// Bounded so a stuck transfer or bus can't hang the caller (often an ISR).
+bool I2CHandle::Impl::WaitReady(uint32_t timeout_ms)
+{
+    // TIM2 ticks: wrap-safe while the timeout is under ~17 s
+    constexpr uint32_t kMaxTimeoutMs = 15000;
+    const uint32_t     ticks_per_ms  = System::GetTickFreq() / 1000;
+    const uint32_t     timeout_ticks
+        = (timeout_ms < kMaxTimeoutMs ? timeout_ms : kMaxTimeoutMs)
+          * ticks_per_ms;
+    const bool     master = config_.mode == I2CHandle::Config::Mode::I2C_MASTER;
+    const uint32_t start  = System::GetTick();
+    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY
+          || (master && __HAL_I2C_GET_FLAG(&i2c_hal_handle_, I2C_FLAG_BUSY)))
+    {
+        if(System::GetTick() - start >= timeout_ticks)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 I2CHandle::Result I2CHandle::Impl::TransmitBlocking(uint16_t address,
                                                     uint8_t* data,
                                                     uint16_t size,
                                                     uint32_t timeout)
 {
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    if(!WaitReady(timeout))
+        return I2CHandle::Result::ERR;
 
     HAL_StatusTypeDef status;
     if(config_.mode == I2CHandle::Config::Mode::I2C_MASTER)
@@ -348,8 +375,8 @@ I2CHandle::Result I2CHandle::Impl::ReceiveBlocking(uint16_t address,
                                                    uint16_t size,
                                                    uint32_t timeout)
 {
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    if(!WaitReady(timeout))
+        return I2CHandle::Result::ERR;
 
     HAL_StatusTypeDef status;
     if(config_.mode == I2CHandle::Config::Mode::I2C_MASTER)
@@ -415,8 +442,8 @@ I2CHandle::Result I2CHandle::Impl::ReadDataAtAddress(uint16_t address,
     if(config_.mode != I2CHandle::Config::Mode::I2C_MASTER)
         return I2CHandle::Result::ERR;
 
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    if(!WaitReady(timeout))
+        return I2CHandle::Result::ERR;
     if(HAL_I2C_Mem_Read(&i2c_hal_handle_,
                         address << 1,
                         mem_address,
@@ -442,8 +469,8 @@ I2CHandle::Result I2CHandle::Impl::WriteDataAtAddress(uint16_t address,
     if(config_.mode != I2CHandle::Config::Mode::I2C_MASTER)
         return I2CHandle::Result::ERR;
 
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    if(!WaitReady(timeout))
+        return I2CHandle::Result::ERR;
     if(HAL_I2C_Mem_Write(&i2c_hal_handle_,
                          address << 1,
                          mem_address,
@@ -469,8 +496,9 @@ I2CHandle::Impl::StartDmaTransmission(uint16_t                       address,
     // and from user code via dsy_i2c_transmit_dma()
     // TODO: Add some sort of locking mechanism.
 
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    constexpr uint32_t kDmaStartTimeoutMs = 10;
+    if(!WaitReady(kDmaStartTimeoutMs))
+        return I2CHandle::Result::ERR;
 
     // reinit the DMA
     i2c_dma_tc_handle_.Instance = DMA1_Stream6;
@@ -541,8 +569,9 @@ I2CHandle::Impl::StartDmaReception(uint16_t                       address,
                                    I2CHandle::CallbackFunctionPtr callback,
                                    void* callback_context)
 {
-    // wait for previous transfer to be finished
-    while(HAL_I2C_GetState(&i2c_hal_handle_) != HAL_I2C_STATE_READY) {};
+    constexpr uint32_t kDmaStartTimeoutMs = 10;
+    if(!WaitReady(kDmaStartTimeoutMs))
+        return I2CHandle::Result::ERR;
 
     // reinit the DMA
     i2c_dma_tc_handle_.Instance = DMA1_Stream6;
@@ -651,6 +680,79 @@ void I2CHandle::Impl::DeinitPins()
     HAL_GPIO_DeInit(port, pin);
 }
 
+// Clocks out a slave that holds SDA low mid-byte, then sends a STOP
+void I2CHandle::Impl::ClearBus()
+{
+    GPIO_TypeDef*  scl_port = GetHALPort(config_.pin_config.scl);
+    const uint16_t scl      = GetHALPin(config_.pin_config.scl);
+    GPIO_TypeDef*  sda_port = GetHALPort(config_.pin_config.sda);
+    const uint16_t sda      = GetHALPin(config_.pin_config.sda);
+
+    GPIO_InitTypeDef io = {};
+    io.Mode             = GPIO_MODE_OUTPUT_OD;
+    io.Pull             = GPIO_NOPULL;
+    io.Speed            = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_WritePin(scl_port, scl, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(sda_port, sda, GPIO_PIN_SET);
+    io.Pin = scl;
+    HAL_GPIO_Init(scl_port, &io);
+    io.Pin = sda;
+    HAL_GPIO_Init(sda_port, &io);
+
+    constexpr uint32_t kHalfBitUs = 5;
+    for(int i = 0; i < 9 && HAL_GPIO_ReadPin(sda_port, sda) == GPIO_PIN_RESET;
+        i++)
+    {
+        HAL_GPIO_WritePin(scl_port, scl, GPIO_PIN_RESET);
+        System::DelayUs(kHalfBitUs);
+        HAL_GPIO_WritePin(scl_port, scl, GPIO_PIN_SET);
+        System::DelayUs(kHalfBitUs);
+    }
+
+    HAL_GPIO_WritePin(scl_port, scl, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(sda_port, sda, GPIO_PIN_RESET);
+    System::DelayUs(kHalfBitUs);
+    HAL_GPIO_WritePin(scl_port, scl, GPIO_PIN_SET);
+    System::DelayUs(kHalfBitUs);
+    HAL_GPIO_WritePin(sda_port, sda, GPIO_PIN_SET);
+    System::DelayUs(kHalfBitUs);
+}
+
+I2CHandle::Result I2CHandle::Impl::Recover()
+{
+    I2CHandle::CallbackFunctionPtr callback = nullptr;
+    void*                          context  = nullptr;
+    {
+        ScopedIrqBlocker block;
+        const int        idx = int(config_.periph);
+        if(dma_active_peripheral_ == idx)
+        {
+            HAL_DMA_Abort(&i2c_dma_tc_handle_);
+            dma_active_peripheral_ = -1;
+            callback               = next_callback_;
+            context                = next_callback_context_;
+            next_callback_         = nullptr;
+        }
+        if(idx < kNumI2CWithDma)
+        {
+            queued_dma_transfers_[idx].Invalidate();
+        }
+        HAL_I2C_DeInit(&i2c_hal_handle_);
+    }
+
+    if(config_.mode == I2CHandle::Config::Mode::I2C_MASTER)
+    {
+        ClearBus();
+    }
+    const I2CHandle::Result result = Init(config_);
+
+    if(callback != nullptr)
+    {
+        callback(context, I2CHandle::Result::ERR);
+    }
+    return result;
+}
+
 volatile int8_t         I2CHandle::Impl::dma_active_peripheral_;
 I2CHandle::Impl::DmaJob I2CHandle::Impl::queued_dma_transfers_[kNumI2CWithDma];
 I2CHandle::CallbackFunctionPtr I2CHandle::Impl::next_callback_;
@@ -671,6 +773,9 @@ extern "C" void HAL_I2C_MspInit(I2C_HandleTypeDef* i2c_handle)
 
         HAL_NVIC_SetPriority(I2C1_EV_IRQn, 0, 0);
         HAL_NVIC_EnableIRQ(I2C1_EV_IRQn);
+        // BERR/ARLO/OVR during DMA arrive here; unhandled, the handle stays BUSY
+        HAL_NVIC_SetPriority(I2C1_ER_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(I2C1_ER_IRQn);
     }
     else if(i2c_handle->Instance == I2C2)
     {
@@ -682,6 +787,9 @@ extern "C" void HAL_I2C_MspInit(I2C_HandleTypeDef* i2c_handle)
 
         HAL_NVIC_SetPriority(I2C2_EV_IRQn, 0, 0);
         HAL_NVIC_EnableIRQ(I2C2_EV_IRQn);
+        // BERR/ARLO/OVR during DMA arrive here; unhandled, the handle stays BUSY
+        HAL_NVIC_SetPriority(I2C2_ER_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(I2C2_ER_IRQn);
     }
     else if(i2c_handle->Instance == I2C3)
     {
@@ -692,6 +800,9 @@ extern "C" void HAL_I2C_MspInit(I2C_HandleTypeDef* i2c_handle)
 
         HAL_NVIC_SetPriority(I2C3_EV_IRQn, 0, 0);
         HAL_NVIC_EnableIRQ(I2C3_EV_IRQn);
+        // BERR/ARLO/OVR during DMA arrive here; unhandled, the handle stays BUSY
+        HAL_NVIC_SetPriority(I2C3_ER_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(I2C3_ER_IRQn);
     }
     else if(i2c_handle->Instance == I2C4)
     {
@@ -765,6 +876,21 @@ extern "C" void I2C2_EV_IRQHandler()
 extern "C" void I2C3_EV_IRQHandler()
 {
     HAL_I2C_EV_IRQHandler(&i2c_handles[2].i2c_hal_handle_);
+}
+
+extern "C" void I2C1_ER_IRQHandler()
+{
+    HAL_I2C_ER_IRQHandler(&i2c_handles[0].i2c_hal_handle_);
+}
+
+extern "C" void I2C2_ER_IRQHandler()
+{
+    HAL_I2C_ER_IRQHandler(&i2c_handles[1].i2c_hal_handle_);
+}
+
+extern "C" void I2C3_ER_IRQHandler()
+{
+    HAL_I2C_ER_IRQHandler(&i2c_handles[2].i2c_hal_handle_);
 }
 
 extern "C" void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef* i2c_handle)
@@ -853,6 +979,11 @@ I2CHandle::Result I2CHandle::ReadDataAtAddress(uint16_t address,
 {
     return pimpl_->ReadDataAtAddress(
         address, mem_address, mem_address_size, data, data_size, timeout);
+}
+
+I2CHandle::Result I2CHandle::Recover()
+{
+    return pimpl_->Recover();
 }
 
 I2CHandle::Result I2CHandle::WriteDataAtAddress(uint16_t address,
